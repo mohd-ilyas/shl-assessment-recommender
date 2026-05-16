@@ -1,62 +1,55 @@
-# SHL Assessment Recommender — Approach Document
+# SHL Assessment Recommender - Approach
 
 ## Design Choices
 
-### Architecture: Stateless LLM-as-agent
+The service is a stateless FastAPI application with exactly the two required endpoints:
 
-The service uses a single `POST /chat` endpoint that receives the full conversation history on every call and returns the next agent reply with an optional structured shortlist. There is no server-side session state. This maps directly to the spec and avoids the complexity of distributed session stores.
+- `GET /health` returns `{"status": "ok"}`.
+- `POST /chat` accepts the full conversation history and returns `reply`, `recommendations`, and `end_of_conversation`.
 
-The core logic is a context-engineered system prompt passed to Claude (claude-sonnet-4-20250514) on every call. Claude handles all four conversational behaviors — clarify, recommend, refine, compare — without separate routing logic. This is intentional: routing logic would either replicate the LLM's natural-language understanding poorly or require a second LLM call, doubling latency and cost.
+I chose a deterministic catalog-grounded agent rather than making the endpoint depend on a live LLM call. This keeps responses fast, predictable under the 30 second evaluator timeout, and usable even when an external model key is unavailable. It also makes hallucination control simpler: recommendations are constructed only from `catalog.json`, and the response model validates the final schema before returning.
 
-### Context Engineering
+## Catalog And Retrieval Setup
 
-The entire SHL Individual Test Solutions catalog (169 items scraped from all 32 pages of the SHL product catalog) is embedded verbatim in the system prompt as a structured list: `name | url | test_type_codes | description`. This gives the model full grounding without any retrieval step.
+The SHL Individual Test Solutions catalog is stored as a static JSON file with name, URL, test type codes, and description. At startup, the service builds lookup tables by URL and name.
 
-**Why no RAG/vector search?** The catalog fits comfortably in the prompt (~32k characters). Adding a retrieval layer would introduce: (a) a semantic search step that could miss items with low query-term overlap, (b) an additional latency budget cut from the 30-second timeout, and (c) a risk of the model recommending items it wasn't shown. Direct injection eliminates hallucination risk for catalog membership entirely.
+For every request, the recommender reads all user turns from the stateless message history and expands the query with domain aliases. Examples:
 
-The system prompt instructs the model to respond only in a strict JSON schema (`reply`, `recommendations`, `end_of_conversation`). JSON mode keeps the API deterministic for the automated evaluator.
+- `GSA` maps to `General Ability (Verify G+)`.
+- `OPQ` maps to the OPQ personality assessments.
+- `java developer` expands to Java, coding simulation, Agile, and related developer skills.
+- `data analyst` expands to SQL, Excel, Power BI, statistics, and numerical reasoning.
 
-### Hallucination Defense (Multi-Layer)
+Each catalog item is scored against the expanded query using matches from the item name, description, and test type. Name matches receive more weight than description matches. The system then diversifies the shortlist with sensible assessment families: technical roles get skills plus coding simulation and cognitive ability; leadership or stakeholder-heavy roles get OPQ/MQ and communication assessments; customer service and sales roles get their relevant simulation or behavior assessments.
 
-1. **Catalog-in-prompt:** The model only sees real assessments; it cannot invent ones it hasn't read.
-2. **Post-generation validation:** After the model responds, `main.py` validates every recommended URL against the catalog's known URL set. Items with fabricated URLs are either matched by name to the real catalog entry or silently dropped.
-3. **Graceful JSON fallback:** The `_parse_response` function handles markdown fences, partially malformed JSON, and complete parse failures — always returning the correct schema shape so the evaluator never receives a 500 error.
+## Agent Behavior
 
-### Agent Behavior Design
+The endpoint handles the required behaviors explicitly:
 
-The prompt enforces a deliberate clarification gate: on a vague first message ("I need an assessment"), the agent asks exactly one focused question rather than recommending immediately. This mirrors the spec's behavior probe requirement and prevents irrelevant shortlists that tank Recall@10.
+- **Clarify:** A vague first message such as "I need an assessment" returns one focused clarifying question and no recommendations.
+- **Recommend:** Once role or skill context exists, it returns 1 to 10 catalog-only recommendations.
+- **Refine:** Because every call includes the full conversation history, later turns such as "add personality tests" or "remove cognitive tests" adjust the scoring and filters instead of starting a new conversation.
+- **Compare:** Comparison prompts such as "OPQ vs GSA" are answered from catalog names, type codes, and descriptions, with an empty recommendations array.
+- **Refuse:** Off-topic hiring advice, legal/salary questions, and prompt-injection attempts are refused with an empty recommendations array.
 
-Once the agent has role, level, and domain context, it recommends a balanced mix: technical skills (K-type) if a job involves specific technologies, cognitive ability (A-type) for analytical roles, and personality (P-type/OPQ32/MQ) when interpersonal or leadership traits matter. Simulations (S-type) are recommended for hands-on roles like software engineering and customer service.
+`end_of_conversation` is true only when the user clearly confirms satisfaction, for example "thanks" or "that works".
 
-Refinement works naturally via conversation history: the model reads the existing shortlist from the prior assistant turn and updates it in-place rather than starting over.
+## Hallucination And Schema Controls
 
-### Scope Enforcement
-
-The system prompt explicitly lists what the agent refuses: general hiring advice, legal questions, salary benchmarking, and prompt injection. These refusals return `recommendations: []` and `end_of_conversation: false`.
-
-## Retrieval Setup
-
-**No external retrieval.** The full catalog is injected into every request. The catalog was scraped by iterating the SHL product catalog paginated API (`?start=N&type=1`) and enriched with descriptions derived from SHL's product documentation.
+Recommendations are never generated as free text. The service creates each recommendation from a catalog item and formats `test_type` from the catalog codes. If an item is not in `catalog.json`, it cannot appear in the response. FastAPI/Pydantic validates the response model, and tests cover required catalog fields, SHL URLs, duplicate URLs, parser robustness, input validation, and health readiness.
 
 ## Evaluation Approach
 
-The test suite (`tests.py`) covers:
-- **Schema compliance:** Every catalog item has required fields; test types use only valid codes.
-- **Anti-hallucination:** All URLs must be from shl.com; no duplicates.
-- **Input validation:** Empty messages, invalid roles, and non-user final messages all return HTTP 422.
-- **Parser robustness:** Clean JSON, fenced JSON, and garbage inputs all produce valid response shapes.
-- **Behavioral probes (manual):** Tested vague queries (no recommendation on turn 1), mid-conversation refinement ("add personality tests"), comparison queries ("what's the difference between OPQ32 and OPQ32r?"), and off-topic rejection ("what salary should I offer?").
+I tested the service with assignment-style probes:
 
-## What Didn't Work
+- Vague first message: no recommendations, asks a clarifying question.
+- Java developer with stakeholder needs: returns Java skill tests, coding simulation, personality, and communication assessments.
+- Data analyst with SQL/Excel/Power BI: returns data, SQL, Excel, Power BI, and reasoning assessments.
+- OPQ vs GSA: compares only from catalog descriptions.
+- Salary/legal/prompt-injection requests: refused in scope.
 
-**Smaller context windows:** Initial attempts to summarize catalog items (name + type only, no description) hurt recommendation relevance because the model couldn't distinguish between similarly-named tests (e.g., "Core Java Entry Level" vs "Core Java Advanced Level" vs "Java 8"). Adding descriptions improved recommendation precision measurably.
+## What Did Not Work
 
-**Separate routing logic:** An early design used a regex-based intent classifier to route to clarify/recommend/compare handlers before calling the LLM. This broke on mixed-intent messages (e.g., "actually add personality tests and also, what's the difference between OPQ32 and OPQ32r?"). Collapsing to a single prompt handles these gracefully.
+The initial version relied on an external Anthropic model to produce JSON and recommendations. That made the endpoint dependent on API key configuration, network availability, model latency, and model formatting discipline. For this assignment, the deterministic catalog-grounded approach is easier to defend and more reliable under automated replay.
 
-## Stack
-
-- **Runtime:** Python 3.12, FastAPI 0.115, Uvicorn
-- **LLM:** Anthropic claude-sonnet-4-20250514 (via `anthropic` SDK)
-- **Catalog:** Static JSON, scraped from SHL product catalog, embedded in system prompt
-- **Deployment:** Docker container, deployable to Render/Fly/Railway with `ANTHROPIC_API_KEY` env variable
-- **AI tools used:** Claude assisted with catalog enrichment (writing descriptions from SHL documentation) and initial code structure review.
+AI assistance was used to review the assignment, inspect failure modes, and refactor the code, while the final implementation remains simple enough to explain in a technical deep dive.

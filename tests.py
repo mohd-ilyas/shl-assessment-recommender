@@ -6,10 +6,7 @@ import json
 import os
 import sys
 
-import pytest
-
 sys.path.insert(0, ".")
-os.environ.setdefault("ANTHROPIC_API_KEY", "test-placeholder")
 
 from fastapi.testclient import TestClient
 from main import app, CATALOG, _parse_response, CATALOG_INDEX
